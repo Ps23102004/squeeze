@@ -16,16 +16,23 @@ __version__ = "0.1.0"
 # Config
 
 NOISE_SUBSTRINGS = ["node_modules/", ".git/", "__pycache__/", "dist/", ".venv/"]
-LLM_MIN_CHARS = 4000          # only summarize prefiltered results bigger than this
+LLM_MIN_CHARS = 4000          # below this, not worth a model call -- skip the LLM stage entirely
+LLM_MAX_CHARS = 20000         # above this, a single-shot summary can't preserve enough -- skip, prefilter-only is honest
 TRUNCATE_HEAD_LINES = 150
 TRUNCATE_TAIL_LINES = 50
 TRUNCATE_MIN_LINES = TRUNCATE_HEAD_LINES + TRUNCATE_TAIL_LINES + 20
 REPEAT_THRESHOLD = 3           # a run of >= this many identical lines gets collapsed
 OLLAMA_URL = "http://localhost:11434/api/generate"
-DEFAULT_MODEL = "gemma4:e2b-mlx"   # gemma4:e4b-mlx measured ~21s/call warm on this box; e2b is ~80x faster
-OLLAMA_NUM_PREDICT = 400      # token budget for a real summary, not the empty-response trap at num_predict=8
+DEFAULT_MODEL = "gemma4:e2b-mlx"
+# num_predict scales with input size instead of a fixed budget: a fixed budget crushed large
+# inputs disproportionately (measured: a ~5,400-token input at a fixed 400-token budget dropped
+# to 13% fidelity). Ratio and bounds below are reasonable defaults, not tuned per-content-type.
+OLLAMA_NUM_PREDICT_RATIO = 0.3
+OLLAMA_NUM_PREDICT_MIN = 120
+OLLAMA_NUM_PREDICT_MAX = 1200
 OLLAMA_KEEP_ALIVE = "30m"
-LLM_MIN_OUTPUT_CHARS = 10     # shorter (or empty) than this = treat as a FAILED compression, not a saving
+LLM_MIN_OUTPUT_CHARS = 10      # shorter (or empty) than this = treat as a FAILED compression, not a saving
+FIDELITY_FLOOR = 0.90          # an LLM result below this is discarded; falls back to prefilter-only
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\].*?\x07|\x1b[@-Z\\-_]")
 PATH_RE = re.compile(r"(?:\.{1,2}/)?(?:[\w][\w.\-]*/)+[\w.\-]+")
@@ -111,9 +118,18 @@ def hash_content(text):
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
-def prefilter(text, seen_hashes, tool_use_id=None):
-    """Run the full deterministic pipeline. `seen_hashes` is a session-scoped
-    {content_hash: tool_use_id} memo used to dedupe repeated file content."""
+def prefilter(text, seen_hashes, tool_use_id=None, truncate=False):
+    """Run the deterministic pipeline. `seen_hashes` is a session-scoped
+    {content_hash: tool_use_id} memo used to dedupe repeated file content.
+
+    `truncate` is OFF by default and must be opted into. Measured on a real
+    219-call session: ANSI-strip, whitespace-collapse, noise-drop, and
+    repeat-collapse are all 100.000% fidelity -- genuinely free. Adding
+    middle_truncate drops that to 93.0% on just 5 of 219 calls (the ones
+    big enough to hit it); the other four steps carry zero fidelity risk.
+    Default prefilter() output is therefore near-lossless; --truncate is a
+    separate, clearly-lossy tradeoff for pathologically huge blobs.
+    """
     stats = {"dup_of": None, "noise_dropped": 0, "lines_collapsed": 0, "truncated_cut": 0}
     text = strip_ansi(text)
     h = hash_content(text)
@@ -130,14 +146,15 @@ def prefilter(text, seen_hashes, tool_use_id=None):
     text = collapse_whitespace(text)
     text, stats["noise_dropped"] = drop_noise_paths(text)
     text, stats["lines_collapsed"] = collapse_repeated_lines(text)
-    text, stats["truncated_cut"] = middle_truncate(text)
+    if truncate:
+        text, stats["truncated_cut"] = middle_truncate(text)
     return text, stats
 
 
 # ---------------------------------------------------------------------------
 # Optional local-LLM pass
 
-def call_ollama(model, prompt, timeout=60):
+def call_ollama(model, prompt, num_predict, timeout=60):
     """POST to Ollama's generate endpoint. Returns None on any failure so
     callers can degrade gracefully instead of crashing when Ollama is down.
 
@@ -153,7 +170,7 @@ def call_ollama(model, prompt, timeout=60):
         "stream": False,
         "think": False,
         "keep_alive": OLLAMA_KEEP_ALIVE,
-        "options": {"temperature": 0, "num_predict": OLLAMA_NUM_PREDICT},
+        "options": {"temperature": 0, "num_predict": num_predict},
     }).encode()
     req = urllib.request.Request(
         OLLAMA_URL, data=body, headers={"Content-Type": "application/json"}
@@ -165,18 +182,33 @@ def call_ollama(model, prompt, timeout=60):
         return None
 
 
+def compute_num_predict(input_chars):
+    """Output token budget proportional to input size, not fixed. A fixed
+    budget crushed large inputs disproportionately (measured: ~5,400 input
+    tokens at a fixed 400-token budget -> 13% fidelity)."""
+    input_tokens = approx_tokens(input_chars)
+    target = int(input_tokens * OLLAMA_NUM_PREDICT_RATIO)
+    return max(OLLAMA_NUM_PREDICT_MIN, min(OLLAMA_NUM_PREDICT_MAX, target))
+
+
 def llm_summarize(text, model):
     """Returns (result_text, ok). ok=False means the LLM stage did not
     produce a usable result (Ollama unreachable, or the response was empty
     or suspiciously short) and result_text falls back to the unchanged
-    prefiltered text -- callers must never count a failed call as a saving."""
+    prefiltered text -- callers must never count a failed call as a saving.
+
+    This only guards against an empty/near-empty response. It does NOT check
+    whether the response is a *faithful* compression -- that's the fidelity
+    guard's job, applied by the caller (which has the original text to
+    compare against; this function only sees the already-prefiltered input).
+    """
     prompt = (
         "Compress the following tool output so another AI agent keeps only what "
         "it needs. Preserve every file path, number, and error string verbatim. "
         "Drop narrative filler and repeated boilerplate. Be as short as possible.\n\n"
         f"---\n{text}\n---\nCompressed:"
     )
-    out = call_ollama(model, prompt)
+    out = call_ollama(model, prompt, num_predict=compute_num_predict(len(text)))
     if out is None or len(out) < LLM_MIN_OUTPUT_CHARS:
         return text, False
     return out, True
@@ -281,68 +313,119 @@ def approx_tokens(n_chars):
 # ---------------------------------------------------------------------------
 # eval subcommand
 
-def run_eval(path, limit, use_llm, model, as_json):
+def _new_tool_row():
+    return dict(
+        n=0, orig=0, pre=0, pre_fid_n=0, pre_fid_d=0,
+        llm_try=0, skip_small=0, skip_large=0, empty_fail=0, floor_fail=0, accepted=0,
+        acc_orig=0, acc_llm=0, acc_fid_n=0, acc_fid_d=0,
+        final=0, final_fid_n=0, final_fid_d=0,
+    )
+
+
+def _apply_llm_stage(text, compressed, model, floor):
+    """Attempt the LLM stage on already-prefiltered `compressed` text, with
+    the size band and fidelity floor enforced. Returns (final_text, status,
+    extra) where status is one of skip_small/skip_large/empty_fail/
+    floor_fail/accepted, and extra holds accepted-only stats (or None)."""
+    pre_chars = len(compressed)
+    if pre_chars <= LLM_MIN_CHARS:
+        return compressed, "skip_small", None
+    if pre_chars > LLM_MAX_CHARS:
+        return compressed, "skip_large", None
+    out, ok = llm_summarize(compressed, model)
+    if not ok:
+        return compressed, "empty_fail", None
+    rate, den, num = fidelity(text, out)
+    if den and rate < floor:
+        return compressed, "floor_fail", None  # discard: below floor, fall back to prefilter-only
+    return out, "accepted", (len(text), len(out), num, den)
+
+
+def run_eval(path, limit, use_llm, model, as_json, truncate=False, floor=FIDELITY_FLOOR):
     seen_hashes = {}
     per_tool = {}
     count = 0
     for name, tool_id, text in parse_transcript(path, limit=limit):
         count += 1
         orig_chars = len(text)
-        compressed, _ = prefilter(text, seen_hashes, tool_id)
-        pre_chars = len(compressed)
-        final = compressed
-        llm_tried = llm_failed = 0
-        if use_llm and pre_chars > LLM_MIN_CHARS:
-            llm_tried = 1
-            final, ok = llm_summarize(compressed, model)
-            if not ok:
-                llm_failed = 1
-        llm_chars = len(final)
-        rate, den, num = fidelity(text, final)
-        d = per_tool.setdefault(name, dict(n=0, orig=0, pre=0, llm=0, fid_num=0, fid_den=0, llm_tried=0, llm_failed=0))
+        compressed, _ = prefilter(text, seen_hashes, tool_id, truncate=truncate)
+        pre_rate, pre_den, pre_num = fidelity(text, compressed)
+
+        final, status, extra = compressed, None, None
+        if use_llm:
+            final, status, extra = _apply_llm_stage(text, compressed, model, floor)
+        final_rate, final_den, final_num = fidelity(text, final)
+
+        d = per_tool.setdefault(name, _new_tool_row())
         d["n"] += 1
         d["orig"] += orig_chars
-        d["pre"] += pre_chars
-        d["llm"] += llm_chars
-        d["fid_num"] += num
-        d["fid_den"] += den
-        d["llm_tried"] += llm_tried
-        d["llm_failed"] += llm_failed
+        d["pre"] += len(compressed)
+        d["pre_fid_n"] += pre_num
+        d["pre_fid_d"] += pre_den
+        d["final"] += len(final)
+        d["final_fid_n"] += final_num
+        d["final_fid_d"] += final_den
+        if status == "skip_small":
+            d["skip_small"] += 1
+        elif status == "skip_large":
+            d["skip_large"] += 1
+        elif status == "empty_fail":
+            d["llm_try"] += 1
+            d["empty_fail"] += 1
+        elif status == "floor_fail":
+            d["llm_try"] += 1
+            d["floor_fail"] += 1
+        elif status == "accepted":
+            d["llm_try"] += 1
+            d["accepted"] += 1
+            acc_orig, acc_llm, acc_num, acc_den = extra
+            d["acc_orig"] += acc_orig
+            d["acc_llm"] += acc_llm
+            d["acc_fid_n"] += acc_num
+            d["acc_fid_d"] += acc_den
 
-    total = dict(n=0, orig=0, pre=0, llm=0, fid_num=0, fid_den=0, llm_tried=0, llm_failed=0)
+    total = _new_tool_row()
     for d in per_tool.values():
         for k in total:
             total[k] += d[k]
 
     if as_json:
         out = {
-            "tools": {
-                name: _row(d, use_llm) for name, d in sorted(per_tool.items())
-            },
+            "tools": {name: _row(d, use_llm) for name, d in sorted(per_tool.items())},
             "total": _row(total, use_llm),
             "calls_processed": count,
+            "fidelity_floor": floor if use_llm else None,
         }
         print(json.dumps(out, indent=2))
     else:
-        _print_table(per_tool, total, use_llm, count)
+        _print_table(per_tool, total, use_llm, count, floor)
 
 
 def _row(d, use_llm):
-    pct_pre = _pct(d["orig"] - d["pre"], d["orig"])
-    pct_llm = _pct(d["orig"] - d["llm"], d["orig"]) if use_llm else None
-    fid = (d["fid_num"] / d["fid_den"]) if d["fid_den"] else 1.0
+    pre_fid = (d["pre_fid_n"] / d["pre_fid_d"]) if d["pre_fid_d"] else 1.0
     row = {
         "n": d["n"],
         "orig_tokens": approx_tokens(d["orig"]),
         "prefilter_tokens": approx_tokens(d["pre"]),
-        "pct_saved_prefilter": round(pct_pre, 1),
-        "fidelity": round(fid, 3),
+        "pct_saved_prefilter": round(_pct(d["orig"] - d["pre"], d["orig"]), 1),
+        "prefilter_fidelity": round(pre_fid, 3),
     }
     if use_llm:
-        row["llm_tokens"] = approx_tokens(d["llm"])
-        row["pct_saved_llm"] = round(pct_llm, 1)
-        row["llm_tried"] = d["llm_tried"]
-        row["llm_failed"] = d["llm_failed"]
+        acc_fid = (d["acc_fid_n"] / d["acc_fid_d"]) if d["acc_fid_d"] else None
+        final_fid = (d["final_fid_n"] / d["final_fid_d"]) if d["final_fid_d"] else 1.0
+        row.update({
+            "llm_tried": d["llm_try"],
+            "llm_skipped_small": d["skip_small"],
+            "llm_skipped_large": d["skip_large"],
+            "llm_empty_fail": d["empty_fail"],
+            "llm_floor_fail": d["floor_fail"],
+            "llm_accepted": d["accepted"],
+            "llm_accepted_pct_saved": round(_pct(d["acc_orig"] - d["acc_llm"], d["acc_orig"]), 1) if d["acc_orig"] else None,
+            "llm_accepted_fidelity": round(acc_fid, 3) if acc_fid is not None else None,
+            "final_tokens": approx_tokens(d["final"]),
+            "pct_saved_final": round(_pct(d["orig"] - d["final"], d["orig"]), 1),
+            "final_fidelity_floor_enforced": round(final_fid, 3),
+        })
     return row
 
 
@@ -350,49 +433,59 @@ def _pct(saved, total):
     return (saved / total * 100.0) if total else 0.0
 
 
-def _print_table(per_tool, total, use_llm, count):
+def _print_table(per_tool, total, use_llm, count, floor):
     if use_llm:
-        headers = ["tool", "n", "orig_tok", "prefilt_tok", "llm_tok", "%pre", "%llm", "fidelity", "llm_fail"]
-        widths = [28, 5, 11, 12, 9, 7, 7, 8, 8]
+        headers = ["tool", "n", "orig_tok", "pre_tok", "%pre", "pre_fid", "try", "skip", "fail", "acc", "%final", "final_fid"]
+        widths = [26, 5, 9, 9, 6, 7, 4, 5, 5, 4, 7, 9]
     else:
         headers = ["tool", "n", "orig_tok", "prefilt_tok", "%pre", "fidelity"]
         widths = [28, 5, 11, 12, 7, 8]
 
     def fmt_row(name, d):
-        fid = (d["fid_num"] / d["fid_den"]) if d["fid_den"] else 1.0
-        cells = [name, d["n"], approx_tokens(d["orig"]), approx_tokens(d["pre"])]
+        pre_fid = (d["pre_fid_n"] / d["pre_fid_d"]) if d["pre_fid_d"] else 1.0
+        cells = [name, d["n"], approx_tokens(d["orig"]), approx_tokens(d["pre"]),
+                 f"{_pct(d['orig']-d['pre'], d['orig']):.1f}%", f"{pre_fid*100:.1f}%"]
         if use_llm:
-            cells += [approx_tokens(d["llm"]), f"{_pct(d['orig']-d['pre'], d['orig']):.1f}%",
-                      f"{_pct(d['orig']-d['llm'], d['orig']):.1f}%"]
-        else:
-            cells += [f"{_pct(d['orig']-d['pre'], d['orig']):.1f}%"]
-        cells.append(f"{fid*100:.1f}%")
-        if use_llm:
-            cells.append(f"{d['llm_failed']}/{d['llm_tried']}")
+            final_fid = (d["final_fid_n"] / d["final_fid_d"]) if d["final_fid_d"] else 1.0
+            skip = d["skip_small"] + d["skip_large"]
+            fail = d["empty_fail"] + d["floor_fail"]
+            cells += [d["llm_try"], skip, fail, d["accepted"],
+                      f"{_pct(d['orig']-d['final'], d['orig']):.1f}%", f"{final_fid*100:.1f}%"]
         return cells
 
     def line(cells):
         return "  ".join(str(c).ljust(w) for c, w in zip(cells, widths))
 
-    print(f"squeeze eval -- {count} tool_result blocks processed\n")
+    print(f"squeeze eval -- {count} tool_result blocks processed")
+    if use_llm:
+        print(f"(fidelity floor {floor}: any LLM result below it is discarded, falls back to prefilter-only)")
+    print()
     print(line(headers))
     print(line(["-" * w for w in widths]))
     for name, d in sorted(per_tool.items(), key=lambda kv: -kv[1]["orig"]):
         print(line(fmt_row(name, d)))
     print(line(["-" * w for w in widths]))
     print(line(fmt_row("TOTAL", total)))
+    if use_llm:
+        skip = total["skip_small"] + total["skip_large"]
+        fail = total["empty_fail"] + total["floor_fail"]
+        print(f"\ntry=attempted a model call  skip={skip} (skip_small={total['skip_small']} under "
+              f"{LLM_MIN_CHARS} chars not worth it, skip_large={total['skip_large']} over {LLM_MAX_CHARS} "
+              f"chars too big for one shot)  fail={fail} (empty_fail={total['empty_fail']} empty/short "
+              f"response, floor_fail={total['floor_fail']} below the {floor} fidelity floor)  "
+              f"acc={total['accepted']} (LLM result actually used)")
 
 
 # ---------------------------------------------------------------------------
 # filter subcommand (the production path)
 
-def run_filter(model):
+def run_filter(model, truncate=False, floor=FIDELITY_FLOOR):
     text = sys.stdin.read()
     seen_hashes = {}  # single-shot invocation: no cross-call session memo here
-    compressed, _ = prefilter(text, seen_hashes)
+    compressed, _ = prefilter(text, seen_hashes, truncate=truncate)
     final = compressed
-    if model and len(compressed) > LLM_MIN_CHARS:
-        final, _ok = llm_summarize(compressed, model)  # _ok=False already falls back to compressed
+    if model:
+        final, _status, _extra = _apply_llm_stage(text, compressed, model, floor)
     sys.stdout.write(final)
 
 
@@ -409,15 +502,24 @@ def main(argv=None):
     p_eval.add_argument("--model", default=DEFAULT_MODEL)
     p_eval.add_argument("--limit", type=int, default=None, help="only process the first N tool results")
     p_eval.add_argument("--json", action="store_true")
+    p_eval.add_argument("--truncate", action="store_true",
+                         help="allow middle-truncation of huge blobs (lossy, opt-in; off by default)")
+    p_eval.add_argument("--floor", type=float, default=FIDELITY_FLOOR,
+                         help=f"discard LLM results below this fidelity, fall back to prefilter-only (default {FIDELITY_FLOOR})")
 
     p_filter = sub.add_parser("filter", help="read a tool result on stdin, write the compressed version to stdout")
     p_filter.add_argument("--model", default=None, help=f"local Ollama model to summarize with (e.g. {DEFAULT_MODEL})")
+    p_filter.add_argument("--truncate", action="store_true",
+                          help="allow middle-truncation of huge blobs (lossy, opt-in; off by default)")
+    p_filter.add_argument("--floor", type=float, default=FIDELITY_FLOOR,
+                          help=f"discard LLM results below this fidelity, fall back to prefilter-only (default {FIDELITY_FLOOR})")
 
     args = parser.parse_args(argv)
     if args.cmd == "eval":
-        run_eval(args.transcript, args.limit, not args.no_llm, args.model, args.json)
+        run_eval(args.transcript, args.limit, not args.no_llm, args.model, args.json,
+                  truncate=args.truncate, floor=args.floor)
     elif args.cmd == "filter":
-        run_filter(args.model)
+        run_filter(args.model, truncate=args.truncate, floor=args.floor)
 
 
 if __name__ == "__main__":

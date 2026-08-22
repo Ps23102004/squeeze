@@ -16,7 +16,7 @@ delete something the agent needed with a fidelity check.
 Stdlib only, no dependencies. Clone it and run it with `python3`:
 
 ```bash
-git clone /Users/parthsingh/Developer/squeeze
+git clone https://github.com/Ps23102004/squeeze
 cd squeeze
 python3 -m squeeze --help
 ```
@@ -46,15 +46,15 @@ some_noisy_command | python3 -m squeeze filter
 
 ## What it found
 
-### Headline: an ordinary coding session
+### Headline: an ordinary coding session, safe configuration
 
 The representative case squeeze is built for — a real Claude Code coding
 session (`9c197e4c-c2a6-4465-900b-f9cde6c0b5a1.jsonl`, 219 tool_result
 blocks, 657KB of tool text, **zero image blocks** — top tools Bash 108 /
 Edit 29 / Agent 21 / Write 11 / Read 10, ordinary shell-and-file work).
 
-Free prefilters only (`--no-llm`, instant, zero model calls, **full
-session**):
+Free prefilters only, **default configuration** — no `--truncate`, instant,
+zero model calls, full session:
 
 ```
 squeeze eval -- 219 tool_result blocks processed
@@ -62,10 +62,10 @@ squeeze eval -- 219 tool_result blocks processed
 tool                          n      orig_tok     prefilt_tok   %pre     fidelity
 ----------------------------  -----  -----------  ------------  -------  --------
 Bash                          108    61895        61481         0.7%     100.0%
-mcp__gbrain__query             9     48861        47120         3.6%     97.0%
-Read                           10     19402        16713         13.9%    83.2%
-ExitPlanMode                   3     13679        6440          52.9%    58.5%
-Agent                          21     13396        10923         18.5%    92.2%
+mcp__gbrain__query             9     48861        48861         0.0%     100.0%
+Read                           10     19402        19362         0.2%     100.0%
+ExitPlanMode                   3     13679        13679         0.0%     100.0%
+Agent                          21     13396        13153         1.8%     100.0%
 Workflow                       6     2001         2001          0.0%     100.0%
 Edit                          29     1501         682           54.6%    21.9%
 AskUserQuestion                5     1470         1470          0.1%     100.0%
@@ -76,58 +76,84 @@ Skill                          1     234          16            93.2%    100.0%
 ScheduleWakeup                 3     124          124           0.0%     100.0%
 mcp__gbrain__recall             1     7            7             0.0%     100.0%
 ----------------------------  -----  -----------  ------------  -------  --------
-TOTAL                          219   164479       148432        9.8%     91.2%
+TOTAL                          219   164479       162291        1.3%     98.2%
 ```
 
-**Free prefilters alone: 9.8% off, 91.2% fidelity, in 0.17 seconds with zero
-model calls, over the FULL 219-call session.** `Edit`'s 54.6% comes almost
-entirely from deduping the repeated "file updated successfully"
-confirmations Claude Code appends after every edit; `ExitPlanMode`'s 52.9%
-and `Skill`'s 93.2% come from middle-truncating long plan/skill dumps.
+**Free prefilters alone: 1.3% off, 98.2% fidelity, in ~0.2 seconds with zero
+model calls, over the FULL 219-call session.** Small on purpose: an earlier
+draft of this README defaulted middle-truncation on and headlined 9.8% off —
+that number quietly relied on the one prefilter step that deletes real
+content. Broken out by individual step (all measured on this same session):
+ANSI-strip, whitespace-collapse, noise-path-drop, and repeat-line-collapse
+are **100.000% fidelity, every single call**. Middle-truncation alone drops
+that to 93.0%, on just 5 of 219 calls. So it's now `--truncate`-gated, off by
+default (see "How it works" and the tradeoffs below) — the number above is
+what's left with zero deletion risk. What fidelity loss remains here
+(`Edit` 21.9%, `SendMessage` 50.3%) is the content-hash dedup guard being
+pessimistic about a legitimate compression, not real content loss (see
+Limitations).
 
-Plus the local LLM pass (`gemma4:e2b-mlx`, `think: false`, `num_predict=400`,
-`temperature=0`, via Ollama) — **full session, all 219 calls**, no sampling,
-~3m25s wall-clock now that the model is fixed (see "How it works" for why
-that matters):
+Plus the local LLM pass with the **fidelity floor enforced** (default:
+`--floor 0.90`, `gemma4:e2b-mlx`, `think:false`, `temperature=0`,
+`num_predict` proportional to input size — see "How it works") — full
+session, all 219 calls, ~2m13s wall-clock:
 
 ```
 squeeze eval -- 219 tool_result blocks processed
+(fidelity floor 0.9: any LLM result below it is discarded, falls back to prefilter-only)
 
-tool                          n      orig_tok     prefilt_tok   llm_tok    %pre     %llm     fidelity  llm_fail
-----------------------------  -----  -----------  ------------  ---------  -------  -------  --------  --------
-Bash                          108    61895        61481         31667      0.7%     48.8%    68.4%     0/23
-mcp__gbrain__query              9    48861        47120         2761       3.6%     94.3%    13.2%     0/8
-Read                           10    19402        16713         4421       13.9%    77.2%    24.6%     0/6
-ExitPlanMode                    3    13679        6440          1229       52.9%    91.0%    11.9%     0/2
-Agent                          21    13396        10923         7070       18.5%    47.2%    57.1%     0/3
-Workflow                        6    2001         2001          2001       0.0%     0.0%     100.0%    0/0
-Edit                           29    1501         682           682        54.6%    54.6%    21.9%     0/0
-AskUserQuestion                 5    1470         1470          1470       0.1%     0.1%     100.0%    0/0
-SendMessage                    11    1080         627           627        41.9%    41.9%    50.3%     0/0
-Write                          11    566          566           566        0.0%     0.0%     100.0%    0/0
-WebFetch                        1    257          257           257        0.0%     0.0%     100.0%    0/0
-Skill                           1    234          16            16         93.2%    93.2%    100.0%    0/0
-ScheduleWakeup                  3    124          124           124        0.0%     0.0%     100.0%    0/0
-mcp__gbrain__recall              1    7            7             7          0.0%     0.0%     100.0%    0/0
-----------------------------  -----  -----------  ------------  ---------  -------  -------  --------  --------
-TOTAL                          219   164479       148432        52902      9.8%     67.8%    42.3%     0/42
+tool                        n      orig_tok   pre_tok    %pre    pre_fid  try   skip   fail   acc   %final   final_fid
+--------------------------  -----  ---------  ---------  ------  -------  ----  -----  -----  ----  -------  ---------
+Bash                        108    61895      61481      0.7%    100.0%   23    85     23     0     0.7%     100.0%
+mcp__gbrain__query          9      48861      48861      0.0%    100.0%   2     7      2      0     0.0%     100.0%
+Read                        10     19402      19362      0.2%    100.0%   5     5      5      0     0.2%     100.0%
+ExitPlanMode                3      13679      13679      0.0%    100.0%   0     3      0      0     0.0%     100.0%
+Agent                       21     13396      13153      1.8%    100.0%   3     18     3      0     1.8%     100.0%
+Workflow                    6      2001       2001       0.0%    100.0%   0     6      0      0     0.0%     100.0%
+Edit                        29     1501       682        54.6%   21.9%    0     29     0      0     54.6%    21.9%
+AskUserQuestion              5     1470       1470       0.1%    100.0%   0     5      0      0     0.1%     100.0%
+SendMessage                 11     1080       627        41.9%   50.3%    0     11     0      0     41.9%    50.3%
+Write                       11     566        566        0.0%    100.0%   0     11     0      0     0.0%     100.0%
+WebFetch                     1     257        257        0.0%    100.0%   0     1      0      0     0.0%     100.0%
+Skill                        1     234        16         93.2%   100.0%   0     1      0      0     93.2%    100.0%
+ScheduleWakeup                3    124        124        0.0%    100.0%   0     3      0      0     0.0%     100.0%
+mcp__gbrain__recall           1    7          7          0.0%    100.0%   0     1      0      0     0.0%     100.0%
+--------------------------  -----  ---------  ---------  ------  -------  ----  -----  -----  ----  -------  ---------
+TOTAL                        219   164479     162291     1.3%    98.2%    33    186    33     0     1.3%     98.2%
+
+try=attempted a model call  skip=186 (skip_small=177 under 4,000 chars not worth it, skip_large=9
+over 20,000 chars too big for one shot)  fail=33 (empty_fail=0 empty/short response, floor_fail=33
+below the 0.9 fidelity floor)  acc=0 (LLM result actually used)
 ```
 
-Real, measured, not extrapolated: **67.8% off with the LLM pass, 42.3%
-blended fidelity, 0 compression failures out of 42 attempts** (the `llm_fail`
-column — see "How it works" for exactly what that guards against). The
-`0/42` is the empty-response guard reporting a clean run, not an assumption.
+**The real headline: at the safe default, the LLM stage tried 33 times and
+accepted zero.** Final output equals the prefilter-only output — 1.3% off,
+98.2% fidelity — because every attempted summary fell below 90% fidelity and
+was discarded before it ever reached `final`. This is the floor working
+exactly as designed: it turns "the LLM stage might silently gut your
+content" into "the LLM stage either clears a guaranteed quality bar or it
+does nothing, and `eval` tells you which, per call." On this session, with
+this model, it did nothing — that's a legitimate, disclosed result, not a
+bug, and it's why 1.3%/98.2% — not a bigger blended number — is the figure
+to trust as the default.
 
-The fidelity drop from 91.2% (prefilters) to 42.3% (plus LLM) is the honest
-finding, and it has a clear cause: `num_predict=400` is a **fixed** output
-budget regardless of input size. `mcp__gbrain__query`'s 9 calls average over
-5,400 input tokens each, get crushed to ~300 tokens each (94.3% off) — great
-compression, but at that ratio most literal paths/numbers don't survive
-(13.2% fidelity). `Edit` never even reaches the LLM stage (its prefiltered
-output is under the 4,000-char threshold), so its fidelity there is identical
-to the prefilter-only number. Read that as: **the free prefilter stage is a
-safe default for everything; the LLM stage is a size/fidelity trade-off you
-reach for deliberately on individual large results, not a blanket setting.**
+### Labeled tradeoffs (opt-in, explicitly lossy, NOT the default)
+
+Two switches trade the safety above for more savings. Both measured for
+real, on the same 219 calls, neither recommended as a default:
+
+- **`--truncate`** (allow middle-truncation of huge blobs): **9.8% off,
+  91.2% fidelity, no LLM.** All 8.5 extra points of savings over the safe
+  1.3% come from letting 5 of 219 calls have their middles cut — real
+  content deleted, not summarized or deduped. `ExitPlanMode` and `Skill`'s
+  large savings numbers live here.
+- **`--floor 0.0`** (accept every LLM result, no quality bar): same 33
+  attempted calls as above, all 33 accepted this time: **32.1% off, 73.2%
+  blended fidelity.** This is what the LLM stage produces with no safety
+  net — genuinely better than the fixed-400-token-budget version this
+  project shipped first (see "How it works"), but still well short of a bar
+  worth handing an agent unchecked. Shown so the tradeoff space is visible,
+  not as a recommendation.
 
 ### Second finding: where context actually goes in a browser-automation session
 
@@ -141,21 +167,20 @@ there only ever has **1,182,560 characters (8% of the session)** to work
 with in the first place:
 
 ```
-squeeze eval -- 1191 tool_result blocks processed (--no-llm, full session)
-TOTAL                         1191   295792       272589        7.8%     94.8%
+squeeze eval -- 1191 tool_result blocks processed (--no-llm, full session, default config)
+TOTAL                         1191   295792       282695        4.4%     95.7%
 ```
 
-Free prefilters: 7.8% off, 94.8% fidelity — a smaller percentage than the
-coding session, but that's not squeeze underperforming; it's a finding about
-**where the context budget actually went**. On a browser-automation session,
-squeeze's honest ceiling is bounded by the 8% of the session that's text at
-all — the other 92% is a screenshot-compression problem, not a text one, and
-out of scope here.
+Free prefilters: 4.4% off, 95.7% fidelity — smaller than the coding session,
+but that's not squeeze underperforming; it's a finding about **where the
+context budget actually went**. On a browser-automation session, squeeze's
+honest ceiling is bounded by the 8% of the session that's text at all — the
+other 92% is a screenshot-compression problem, not a text one, and out of
+scope here.
 
 ## How it works
 
-1. **Prefilters** (`squeeze.prefilter`, all free, all deterministic), applied
-   in order:
+1. **Prefilters** (`squeeze.prefilter`, applied in order):
    - strip ANSI escape codes
    - content-hash dedup: if this exact text (post-ANSI-strip) already came
      out of an earlier tool call this session, replace it with
@@ -165,15 +190,29 @@ out of scope here.
      `__pycache__/`, `dist/`, `.venv/`
    - collapse runs of 3+ identical consecutive lines to
      `first copy + "... N identical lines omitted"`
-   - middle-truncate anything still over ~220 lines: keep the first 150 +
-     last 50, note how many were cut
+   - **middle-truncate, OFF by default, `--truncate` to enable**: keep the
+     first 150 lines + last 50, note how many were cut. Measured separately
+     on a real 219-call session: the four steps above are **100.000%
+     fidelity, every call**; middle_truncate alone drops that to 93.0% on
+     just 5 of 219 calls. It's the only prefilter step that deletes real
+     content rather than redundant/noise content, which is why it's the only
+     one gated behind a flag instead of a default.
 2. **Optional local-LLM pass** (`--model gemma4:e2b-mlx` by default, via
-   Ollama's `/api/generate`): only fires on results still over 4,000
-   characters after the prefilters. Prompted to preserve every path, number,
-   and error string verbatim and drop narrative filler. Called with
-   `"think": false`, `"temperature": 0`, `"num_predict": 400`, and
-   `"keep_alive": "30m"`. Two things learned the hard way while building
-   this:
+   Ollama's `/api/generate`): only attempted on results between
+   `LLM_MIN_CHARS` (4,000) and `LLM_MAX_CHARS` (20,000) characters after the
+   prefilters — smaller isn't worth a model call; bigger can't be preserved
+   in one shot, so squeeze skips the call and reports prefilter-only rather
+   than pretend a single-shot summary of a 20K+-character blob is reliable.
+   Prompted to preserve every path, number, and error string verbatim and
+   drop narrative filler. Called with `"think": false`, `"temperature": 0`,
+   `"keep_alive": "30m"`, and `num_predict` **proportional to input size**
+   (`compute_num_predict`: `input_tokens * 0.3`, clamped to 120–1200) instead
+   of a fixed budget. A fixed 400-token budget, which this project shipped
+   first, crushed large inputs disproportionately — a ~5,400-token input
+   measured at 13% fidelity under it. The proportional version measures
+   meaningfully better (see "What it found") but still doesn't reliably
+   clear a 90% bar on its own, which is exactly what the fidelity floor
+   (next point) is for. Two things learned the hard way while building this:
    - **Ollama serializes requests, and per-call cost is dominated by model
      reload, not inference.** A cold/evicted model measured 2.95–4.70s per
      call, almost all of it `load_duration` (2.7–4.3s reloading into
@@ -194,24 +233,34 @@ out of scope here.
      `think=False` with the same budget returns real text. For a compression
      tool this is a specific, dangerous failure mode — an empty result looks
      like a spectacular ~100% saving while having silently destroyed the
-     content. `llm_summarize` guards against it explicitly (next point), and
-     if Ollama is unreachable entirely the call also degrades to a no-op —
+     content. `llm_summarize` guards against exactly this (an empty or
+     under-`LLM_MIN_OUTPUT_CHARS`-character response is treated as a failed
+     call, not a saving, and falls back to the prefiltered text), and if
+     Ollama is unreachable entirely the call also degrades to a no-op —
      either way the pipeline never crashes and never silently loses data.
-   - **Compression failure guard**: if the model's response is empty or
-     shorter than 10 characters (`LLM_MIN_OUTPUT_CHARS`), `llm_summarize`
-     treats it as a failed call, not a saving, and falls back to the
-     prefiltered text. `eval`'s `llm_fail` column reports `<failed>/<tried>`
-     per tool so a silent empty-response regression would show up as a
-     nonzero count instead of an inflated savings number.
-3. **Fidelity guard** (`squeeze.fidelity`): a regex extracts "hard tokens"
+3. **Fidelity floor: a real safety feature, not just a diagnostic**
+   (`--floor`, default 0.90). Even after the empty-response guard above, an
+   LLM response can be real, non-empty, and still a bad compression — so
+   `_apply_llm_stage` checks the accepted response's fidelity (next point)
+   against the floor and **discards anything below it**, falling back to the
+   prefilter-only output for that specific call. `eval`'s `try/skip/fail/acc`
+   columns report exactly what happened to every call, per tool. Measured on
+   the coding session above: the floor rejected all 33 attempts (0 accepted)
+   — the pipeline's final output was safely identical to prefilter-only,
+   not a blended number hiding 13%-fidelity results inside a headline
+   savings percentage. `--floor 0.0` disables this entirely if you want to
+   see the raw, unchecked LLM output (see the labeled tradeoffs above) — that
+   is an explicit opt-in, never the default.
+4. **Fidelity guard** (`squeeze.fidelity`): a regex extracts "hard tokens"
    from the original text — file paths, numbers, quoted identifiers, and
    error/exception lines — and checks each one still appears verbatim in the
    compressed output. This is a deterministic string check, not an LLM
    judgment call, which is exactly why it's cheap enough to run on every
-   single tool result. Tokens that lived on a deliberately-dropped
+   single tool result and to gate the floor above on every LLM call, not
+   just report after the fact. Tokens that lived on a deliberately-dropped
    `node_modules/`-style line don't count against the score, since losing
    those is the prefilter working as intended.
-4. Token counts everywhere are `chars // 4` — a heuristic, not a real
+5. Token counts everywhere are `chars // 4` — a heuristic, not a real
    tokenizer (stdlib-only means no `tiktoken`/Anthropic tokenizer dependency).
 
 ## Wiring it up
@@ -263,7 +312,7 @@ with `~/.claude/hooks/squeeze-report.sh` (make it executable) doing:
 input="$(cat)"
 python3 - "$input" <<'PY'
 import json, sys
-sys.path.insert(0, "/Users/parthsingh/Developer/squeeze")
+sys.path.insert(0, "/path/to/squeeze")  # wherever you cloned this repo
 import squeeze
 
 data = json.loads(sys.argv[1])
@@ -288,45 +337,56 @@ directly.
 
 ## Limitations
 
-- **Lossy compression can drop context the agent needed.** Middle-truncation
-  throws away the actual middle of huge blobs — if the thing the agent
-  needed was in there, it's gone. Content-hash dedup replaces a whole repeated
-  result with a bare tool-use-id reference; an agent that can't resolve that
-  reference back to the original content just sees a dead end.
+- **Middle-truncation genuinely deletes content, which is exactly why it's
+  opt-in.** `--truncate` throws away the actual middle of huge blobs — if
+  the thing the agent needed was in there, it's gone, no summary, no
+  reference, just cut. It's the only prefilter step with this property; the
+  other four measured 100.000% fidelity on every call of a real 219-call
+  session, which is why they're the default and `--truncate` isn't.
+  Content-hash dedup also has a real, disclosed cost, though a milder one:
+  it replaces a whole repeated result with a bare tool-use-id reference, and
+  an agent that can't resolve that reference back to the original content
+  just sees a dead end.
 - **The fidelity guard is a heuristic, not a guarantee.** It's a regex over
   paths/numbers/quotes/error-lines, checked as separate strings — it can't
   tell you the *meaning* survived, only that certain literal substrings did.
   It can also be pessimistic about a legitimate compression: on the coding
-  session above, 23 of `Edit`'s 29 calls are content-hash dedup hits (the
-  "file updated successfully" message repeats after every edit), which is
-  why `Edit` shows 21.9% fidelity even though nothing meaningful was lost —
-  the file path lived in a message the agent already saw once, but the guard
-  only checks the immediate compressed string, so it scores every dedup'd
-  call as if the path vanished. Same story for `tabs_context_mcp` in the
-  browser-automation session (identical tab-state dumps, deduped). The guard
-  also penalizes anything cut in a middle-truncation as a normal cost of
-  that space savings, whether or not the agent actually needed the piece it
-  cut.
-- **The LLM pass depends on Ollama being up**, and even when it's up it's
-  meaningfully lossier than the prefilters. It degrades to a no-op (unchanged
-  prefiltered text) if `localhost:11434` isn't reachable, which keeps the
-  pipeline from crashing but silently gives you less compression than
-  requested — check the `eval` output's `%llm` column, don't assume it ran.
-  On the full coding-session run above, per-tool fidelity after
-  summarization ranged from 100% down to 11.9% (`ExitPlanMode`) and 13.2%
-  (`mcp__gbrain__query`) — both large inputs crushed to a fixed 400-token
-  output budget. Treat the LLM stage as a size/fidelity trade-off you opt
-  into per result, not a free win like the prefilters, and expect it to get
-  *more* lossy, not less, the bigger the input is relative to
-  `OLLAMA_NUM_PREDICT`.
-- **The empty-response guard is real but only as good as its floor.**
-  `llm_summarize` treats anything under 10 characters as a failed call and
-  falls back to the prefiltered text — that catches the exact "thinking
-  model burns its budget and returns nothing" trap this project hit during
-  development, and reports it per-tool in `eval`'s `llm_fail` column. It does
-  *not* catch a model that returns a short-but-nonempty, wrong or garbled
-  answer instead of failing outright; the fidelity guard is the backstop for
-  that, and it's a heuristic (see above), not a guarantee.
+  session above, 23 of `Edit`'s 29 calls and 6 of `SendMessage`'s 11 are
+  content-hash dedup hits (Claude Code repeats near-identical confirmation
+  text after every edit/message), which is why those tools show 21.9% and
+  50.3% fidelity even though nothing meaningful was lost — the content lived
+  in a message the agent already saw once, but the guard only checks the
+  immediate compressed string, so it scores every dedup'd call as if that
+  content vanished. Same story for `tabs_context_mcp` in the
+  browser-automation session (identical tab-state dumps, deduped).
+- **The fidelity floor (`--floor`, default 0.90) is a real safety mechanism,
+  but "0 accepted" is a possible and legitimate outcome, not a malfunction.**
+  On the coding session above it rejected all 33 attempts — every one of
+  them, at the current model/ratio, landed below 90%. That's the floor
+  doing its job (nothing under the bar reached `final`), but it also means
+  the LLM stage contributed literally nothing to that session's numbers.
+  Don't read a nonzero `try` count in `eval`'s output as "LLM savings
+  happened" — check `acc`. If you need the LLM stage to actually contribute
+  savings, that requires either a floor low enough to accept lossier results
+  (see `--floor 0.0` above — explicitly not recommended) or a better
+  model/prompt/ratio than what ships here.
+- **The LLM pass depends on Ollama being up**, and even when it's up, and
+  even with the floor enforced, it's a coin flip whether it helps at all on
+  any given input — see the point above. It degrades to a no-op (unchanged
+  prefiltered text) if `localhost:11434` isn't reachable, so an outage looks
+  identical to "the floor rejected everything": in both cases `final` equals
+  the prefilter-only output. Check `eval`'s `acc` column to know which one
+  actually happened.
+- **The empty-response guard (`LLM_MIN_OUTPUT_CHARS`) and the fidelity floor
+  are two different backstops for two different failures.** The first
+  catches a response that's empty or near-empty outright (the exact
+  "thinking model burns its `num_predict` budget on hidden reasoning and
+  returns nothing" trap this project hit during development). The second
+  catches a response that's real, non-empty, and still an unfaithful
+  compression. Both fall back to prefilter-only on failure; neither one can
+  tell you the *meaning* was preserved, only that enough literal
+  paths/numbers/identifiers survived — see the fidelity-guard point above
+  for what that heuristic can and can't see.
 - **Noise-path dropping is a substring match, not a real path parser** — a
   line that happens to mention `dist/` in prose gets dropped too, not just
   actual `dist/` listing lines.
