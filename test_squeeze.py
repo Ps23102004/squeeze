@@ -106,8 +106,27 @@ def test_fidelity_ignores_deliberately_dropped_noise_paths():
 def test_llm_summarize_degrades_gracefully_when_ollama_unreachable(monkeypatch):
     monkeypatch.setattr(squeeze, "call_ollama", lambda model, prompt, timeout=60: None)
     text = "some tool output that would normally get summarized"
-    out = squeeze.llm_summarize(text, "gemma4:e4b-mlx")
+    out, ok = squeeze.llm_summarize(text, "gemma4:e2b-mlx")
     assert out == text  # falls back to the unmodified prefiltered text
+    assert ok is False
+
+
+def test_llm_summarize_treats_empty_response_as_failure_not_saving(monkeypatch):
+    # The exact trap that motivated this guard: a thinking model with no
+    # think=False burns its num_predict budget on hidden reasoning and
+    # returns "". That must never be scored as a compression win.
+    monkeypatch.setattr(squeeze, "call_ollama", lambda model, prompt, timeout=60: "")
+    text = "some tool output that would normally get summarized, at real length"
+    out, ok = squeeze.llm_summarize(text, "gemma4:e2b-mlx")
+    assert ok is False
+    assert out == text  # falls back to the prefiltered text, not the empty string
+
+
+def test_llm_summarize_accepts_a_real_short_response(monkeypatch):
+    monkeypatch.setattr(squeeze, "call_ollama", lambda model, prompt, timeout=60: "a real summary here")
+    out, ok = squeeze.llm_summarize("original text" * 100, "gemma4:e2b-mlx")
+    assert ok is True
+    assert out == "a real summary here"
 
 
 def test_parse_transcript_matches_tool_use_to_tool_result(tmp_path=None):

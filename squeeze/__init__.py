@@ -22,6 +22,10 @@ TRUNCATE_TAIL_LINES = 50
 TRUNCATE_MIN_LINES = TRUNCATE_HEAD_LINES + TRUNCATE_TAIL_LINES + 20
 REPEAT_THRESHOLD = 3           # a run of >= this many identical lines gets collapsed
 OLLAMA_URL = "http://localhost:11434/api/generate"
+DEFAULT_MODEL = "gemma4:e2b-mlx"   # gemma4:e4b-mlx measured ~21s/call warm on this box; e2b is ~80x faster
+OLLAMA_NUM_PREDICT = 400      # token budget for a real summary, not the empty-response trap at num_predict=8
+OLLAMA_KEEP_ALIVE = "30m"
+LLM_MIN_OUTPUT_CHARS = 10     # shorter (or empty) than this = treat as a FAILED compression, not a saving
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\].*?\x07|\x1b[@-Z\\-_]")
 PATH_RE = re.compile(r"(?:\.{1,2}/)?(?:[\w][\w.\-]*/)+[\w.\-]+")
@@ -135,8 +139,22 @@ def prefilter(text, seen_hashes, tool_use_id=None):
 
 def call_ollama(model, prompt, timeout=60):
     """POST to Ollama's generate endpoint. Returns None on any failure so
-    callers can degrade gracefully instead of crashing when Ollama is down."""
-    body = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode()
+    callers can degrade gracefully instead of crashing when Ollama is down.
+
+    think=False is load-bearing, not cosmetic: on a thinking model, leaving
+    it unset burns the entire num_predict budget on hidden reasoning and
+    returns an EMPTY string -- which would look like a ~100% compression win
+    while actually destroying the content. See llm_summarize's output-floor
+    check below for the second line of defense against that.
+    """
+    body = json.dumps({
+        "model": model,
+        "prompt": prompt,
+        "stream": False,
+        "think": False,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+        "options": {"temperature": 0, "num_predict": OLLAMA_NUM_PREDICT},
+    }).encode()
     req = urllib.request.Request(
         OLLAMA_URL, data=body, headers={"Content-Type": "application/json"}
     )
@@ -148,6 +166,10 @@ def call_ollama(model, prompt, timeout=60):
 
 
 def llm_summarize(text, model):
+    """Returns (result_text, ok). ok=False means the LLM stage did not
+    produce a usable result (Ollama unreachable, or the response was empty
+    or suspiciously short) and result_text falls back to the unchanged
+    prefiltered text -- callers must never count a failed call as a saving."""
     prompt = (
         "Compress the following tool output so another AI agent keeps only what "
         "it needs. Preserve every file path, number, and error string verbatim. "
@@ -155,7 +177,9 @@ def llm_summarize(text, model):
         f"---\n{text}\n---\nCompressed:"
     )
     out = call_ollama(model, prompt)
-    return out if out else text  # Ollama down/failed -> pass through unchanged
+    if out is None or len(out) < LLM_MIN_OUTPUT_CHARS:
+        return text, False
+    return out, True
 
 
 # ---------------------------------------------------------------------------
@@ -267,19 +291,25 @@ def run_eval(path, limit, use_llm, model, as_json):
         compressed, _ = prefilter(text, seen_hashes, tool_id)
         pre_chars = len(compressed)
         final = compressed
+        llm_tried = llm_failed = 0
         if use_llm and pre_chars > LLM_MIN_CHARS:
-            final = llm_summarize(compressed, model)
+            llm_tried = 1
+            final, ok = llm_summarize(compressed, model)
+            if not ok:
+                llm_failed = 1
         llm_chars = len(final)
         rate, den, num = fidelity(text, final)
-        d = per_tool.setdefault(name, dict(n=0, orig=0, pre=0, llm=0, fid_num=0, fid_den=0))
+        d = per_tool.setdefault(name, dict(n=0, orig=0, pre=0, llm=0, fid_num=0, fid_den=0, llm_tried=0, llm_failed=0))
         d["n"] += 1
         d["orig"] += orig_chars
         d["pre"] += pre_chars
         d["llm"] += llm_chars
         d["fid_num"] += num
         d["fid_den"] += den
+        d["llm_tried"] += llm_tried
+        d["llm_failed"] += llm_failed
 
-    total = dict(n=0, orig=0, pre=0, llm=0, fid_num=0, fid_den=0)
+    total = dict(n=0, orig=0, pre=0, llm=0, fid_num=0, fid_den=0, llm_tried=0, llm_failed=0)
     for d in per_tool.values():
         for k in total:
             total[k] += d[k]
@@ -311,6 +341,8 @@ def _row(d, use_llm):
     if use_llm:
         row["llm_tokens"] = approx_tokens(d["llm"])
         row["pct_saved_llm"] = round(pct_llm, 1)
+        row["llm_tried"] = d["llm_tried"]
+        row["llm_failed"] = d["llm_failed"]
     return row
 
 
@@ -320,8 +352,8 @@ def _pct(saved, total):
 
 def _print_table(per_tool, total, use_llm, count):
     if use_llm:
-        headers = ["tool", "n", "orig_tok", "prefilt_tok", "llm_tok", "%pre", "%llm", "fidelity"]
-        widths = [28, 5, 11, 12, 9, 7, 7, 8]
+        headers = ["tool", "n", "orig_tok", "prefilt_tok", "llm_tok", "%pre", "%llm", "fidelity", "llm_fail"]
+        widths = [28, 5, 11, 12, 9, 7, 7, 8, 8]
     else:
         headers = ["tool", "n", "orig_tok", "prefilt_tok", "%pre", "fidelity"]
         widths = [28, 5, 11, 12, 7, 8]
@@ -335,6 +367,8 @@ def _print_table(per_tool, total, use_llm, count):
         else:
             cells += [f"{_pct(d['orig']-d['pre'], d['orig']):.1f}%"]
         cells.append(f"{fid*100:.1f}%")
+        if use_llm:
+            cells.append(f"{d['llm_failed']}/{d['llm_tried']}")
         return cells
 
     def line(cells):
@@ -358,7 +392,7 @@ def run_filter(model):
     compressed, _ = prefilter(text, seen_hashes)
     final = compressed
     if model and len(compressed) > LLM_MIN_CHARS:
-        final = llm_summarize(compressed, model)
+        final, _ok = llm_summarize(compressed, model)  # _ok=False already falls back to compressed
     sys.stdout.write(final)
 
 
@@ -372,12 +406,12 @@ def main(argv=None):
     p_eval = sub.add_parser("eval", help="replay a transcript through the pipeline and report savings")
     p_eval.add_argument("transcript")
     p_eval.add_argument("--no-llm", action="store_true", help="skip the local-LLM stage entirely")
-    p_eval.add_argument("--model", default="gemma4:e4b-mlx")
+    p_eval.add_argument("--model", default=DEFAULT_MODEL)
     p_eval.add_argument("--limit", type=int, default=None, help="only process the first N tool results")
     p_eval.add_argument("--json", action="store_true")
 
     p_filter = sub.add_parser("filter", help="read a tool result on stdin, write the compressed version to stdout")
-    p_filter.add_argument("--model", default=None, help="local Ollama model to summarize with (e.g. gemma4:e4b-mlx)")
+    p_filter.add_argument("--model", default=None, help=f"local Ollama model to summarize with (e.g. {DEFAULT_MODEL})")
 
     args = parser.parse_args(argv)
     if args.cmd == "eval":
