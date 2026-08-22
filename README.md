@@ -46,12 +46,54 @@ some_noisy_command | python3 -m squeeze filter
 
 ## What it found
 
-### Headline: an ordinary coding session, safe configuration
+### 1. The addressable surface is smaller than anyone assumes
 
-The representative case squeeze is built for — a real Claude Code coding
-session (`9c197e4c-c2a6-4465-900b-f9cde6c0b5a1.jsonl`, 219 tool_result
-blocks, 657KB of tool text, **zero image blocks** — top tools Bash 108 /
-Edit 29 / Agent 21 / Write 11 / Read 10, ordinary shell-and-file work).
+Before measuring any compressor, squeeze measured the problem space itself:
+every real Claude Code transcript on this machine (`survey.py`, not part of
+the shipped tool — a reproducibility script for this one finding), streamed
+line-by-line, no model calls.
+
+```
+stat pass: 2,059 files, 1.39 GB on disk under ~/.claude/projects
+2,059/2,059 files parsed OK, 62,633 tool_result blocks, 331,650,652 bytes of tool_result content total
+
+band                      bytes  % of total
+below                39,555,934       11.9%
+compressible          64,639,982       19.5%
+above                 29,785,368        9.0%
+non_text             197,669,368       59.6%
+TOTAL                331,650,652      100.0%
+```
+
+**Across 2,059 real sessions, only 19.5% of tool-output bytes are even
+candidates for text compression.** The rest breaks down as: 59.6% is
+non-text (base64 image/document data squeeze never touches — and not just
+from screenshot tools: `Read`ing an image file dumps the same base64 into a
+`tool_result` as `mcp__claude-in-chrome__computer` does, so even "text
+tools" carry huge non-text payloads); 11.9% is already under 4,000
+characters, small enough that a model call isn't worth it regardless of
+compressor; 9.0% is over 20,000 characters, big enough that a single-shot
+summary can't reliably preserve it. `Read` and `Bash` alone account for most
+of the compressible band (36.0M and 25.4M bytes respectively) — unsurprising,
+since those are the two tools whose output size varies the most call to
+call. Full per-tool breakdown in `survey.py`'s output. (This directory is
+live — it includes this very session's own transcript, growing as this
+README gets written — so a rerun will show slightly different absolute
+counts. The percentages above are stable to within a rounding point.)
+
+This is the more generalizable finding here: it's a fact about the shape of
+real agent tool output, true regardless of which compressor anyone builds
+next, not a property of squeeze or of one session. The two findings below
+are about what happens *inside* that 19.5% (plus what's free everywhere
+else, regardless of band).
+
+### 2. Four of five deterministic prefilters are provably lossless — the shipped default
+
+The prefilters apply to *every* tool result, not just the compressible band
+above, and cost nothing. Measured on a real Claude Code coding session
+(`9c197e4c-c2a6-4465-900b-f9cde6c0b5a1.jsonl`, 219 tool_result blocks, 657KB
+of tool text, **zero image blocks** — top tools Bash 108 / Edit 29 / Agent
+21 / Write 11 / Read 10, ordinary shell-and-file work):
 
 Free prefilters only, **default configuration** — no `--truncate`, instant,
 zero model calls, full session:
@@ -93,10 +135,23 @@ what's left with zero deletion risk. What fidelity loss remains here
 pessimistic about a legitimate compression, not real content loss (see
 Limitations).
 
-Plus the local LLM pass with the **fidelity floor enforced** (default:
-`--floor 0.90`, `gemma4:e2b-mlx`, `think:false`, `temperature=0`,
-`num_predict` proportional to input size — see "How it works") — full
-session, all 219 calls, ~2m13s wall-clock:
+### 3. LLM summarization doesn't clear a hard-token fidelity bar — the honest negative result
+
+Stated plainly: **on this session, at a defensible 0.90 hard-token fidelity
+floor, the LLM stage tried 33 times and accepted zero.** That is the actual
+finding, not a footnote to a smaller savings number. One caveat that's fair
+to the method, not an excuse for it: a 0.90 *hard-token* floor asks a lossy
+summarization step to be near-lossless on every path, number, and quoted
+identifier it touches, and the fidelity metric weighs every one of those
+tokens equally — a stray line number carries the same weight as the one file
+path an agent actually needs next. Some real compressions this floor
+rejected may have preserved everything that mattered and simply dropped an
+incidental number. The floor can't tell the difference, and that's exactly
+why it's conservative by design: it says nothing survives unless *nearly all*
+literal tokens do, which is a defensible bar for something an agent will act
+on unsupervised. Full run, floor enforced (default: `--floor 0.90`,
+`gemma4:e2b-mlx`, `think:false`, `temperature=0`, `num_predict` proportional
+to input size — see "How it works"), all 219 calls, ~2m13s wall-clock:
 
 ```
 squeeze eval -- 219 tool_result blocks processed
@@ -137,10 +192,9 @@ this model, it did nothing — that's a legitimate, disclosed result, not a
 bug, and it's why 1.3%/98.2% — not a bigger blended number — is the figure
 to trust as the default.
 
-### Labeled tradeoffs (opt-in, explicitly lossy, NOT the default)
-
-Two switches trade the safety above for more savings. Both measured for
-real, on the same 219 calls, neither recommended as a default:
+**The tradeoff curve** (opt-in, explicitly lossy, NOT the default). Two
+switches trade the safety above for more savings. Both measured for real, on
+the same 219 calls, neither recommended as a default:
 
 - **`--truncate`** (allow middle-truncation of huge blobs): **9.8% off,
   91.2% fidelity, no LLM.** All 8.5 extra points of savings over the safe
@@ -155,7 +209,7 @@ real, on the same 219 calls, neither recommended as a default:
   worth handing an agent unchecked. Shown so the tradeoff space is visible,
   not as a recommendation.
 
-### Second finding: where context actually goes in a browser-automation session
+### 4. Where context actually goes in a browser-automation session
 
 A different real session (`31b6ec59-3405-458c-8181-b213fc881610.jsonl`,
 1,191 tool_result blocks, heavy `mcp__claude-in-chrome__*` use) makes a
