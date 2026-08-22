@@ -46,46 +46,99 @@ some_noisy_command | python3 -m squeeze filter
 
 ## What it found
 
-### 1. The addressable surface is smaller than anyone assumes
+### 1. The addressable surface is smaller than anyone assumes — and unstable to measure a single way
 
 Before measuring any compressor, squeeze measured the problem space itself:
 every real Claude Code transcript on this machine (`survey.py`, not part of
-the shipped tool — a reproducibility script for this one finding), streamed
+the shipped tool — a reproducibility script for this finding, with
+`--sample N --seed S` to reproduce a random subsample), streamed
 line-by-line, no model calls.
 
+Byte-weighted — % of all tool-output bytes in the whole corpus:
+
 ```
-stat pass: 2,059 files, 1.39 GB on disk under ~/.claude/projects
-2,059/2,059 files parsed OK, 62,633 tool_result blocks, 331,650,652 bytes of tool_result content total
+stat pass: 2,059 files, 1.40 GB on disk under ~/.claude/projects
+1,837 sessions with tool_result content, 62,775 tool_result blocks, 331,852,612 bytes total
 
 band                      bytes  % of total
-below                39,555,934       11.9%
-compressible          64,639,982       19.5%
+below                39,613,586       11.9%
+compressible          64,784,290       19.5%
 above                 29,785,368        9.0%
 non_text             197,669,368       59.6%
-TOTAL                331,650,652      100.0%
+TOTAL                331,852,612      100.0%
 ```
 
-**Across 2,059 real sessions, only 19.5% of tool-output bytes are even
-candidates for text compression.** The rest breaks down as: 59.6% is
-non-text (base64 image/document data squeeze never touches — and not just
-from screenshot tools: `Read`ing an image file dumps the same base64 into a
-`tool_result` as `mcp__claude-in-chrome__computer` does, so even "text
-tools" carry huge non-text payloads); 11.9% is already under 4,000
-characters, small enough that a model call isn't worth it regardless of
-compressor; 9.0% is over 20,000 characters, big enough that a single-shot
-summary can't reliably preserve it. `Read` and `Bash` alone account for most
-of the compressible band (36.0M and 25.4M bytes respectively) — unsurprising,
-since those are the two tools whose output size varies the most call to
-call. Full per-tool breakdown in `survey.py`'s output. (This directory is
-live — it includes this very session's own transcript, growing as this
-README gets written — so a rerun will show slightly different absolute
-counts. The percentages above are stable to within a rounding point.)
+That 19.5% moves a lot under resampling, and the instability is a finding in
+its own right, not a footnote. A small number of sessions hold most of the
+corpus's bytes:
 
-This is the more generalizable finding here: it's a fact about the shape of
-real agent tool output, true regardless of which compressor anyone builds
-next, not a property of squeeze or of one session. The two findings below
-are about what happens *inside* that 19.5% (plus what's free everywhere
-else, regardless of band).
+```
+top 10 of 1,837 sessions hold 34.6% of the corpus's bytes
+top 20 of 1,837 sessions hold 49.3%
+top 50 of 1,837 sessions hold 62.3%
+```
+
+50 sessions — 2.7% of the 1,837 that have any tool output — hold nearly
+two-thirds of every byte. Whichever handful your sample happens to catch (or
+miss) swings the byte-weighted percentage hard. An independent check
+confirmed this directly: a random 120-session sample (seed 7, run
+separately, outside this repo) measured **10.7% compressible / 75.7%
+non-text**, against **19.5% / 59.6% for the full corpus** — a 9-point swing
+on the headline number from resampling alone. Running squeeze's own
+`--sample 120` at a few seeds reproduces the same instability:
+
+```
+seed    compressible   non_text
+1            13.2%        72.8%
+2            14.1%        71.3%
+3            13.3%        71.6%
+7            19.5%        59.4%
+42           22.1%        56.0%
+full         19.5%        59.6%   (all 1,837 sessions)
+```
+
+So alongside the byte-weighted number, report one that isn't dominated by a
+handful of giants: each session's OWN band percentages, then the median
+across sessions.
+
+```
+session-weighted -- each session's own band %, then median/IQR across 1,837 sessions:
+band             median%    p25%    p75%
+below              28.8%   12.8%   62.5%
+compressible       45.3%    7.7%   68.9%
+above                0.0%    0.0%   22.6%
+non_text             0.0%    0.0%    0.0%
+```
+
+This tells a genuinely different story: **the median session has zero
+non-text bytes**, and nearly half its tool-output bytes (45.3%) sit in the
+directly compressible band. Non-text-heavy sessions (mostly
+`mcp__claude-in-chrome__computer` screenshot loops) are real, but they're a
+minority of sessions that happen to be enormous, not the typical case.
+
+Both numbers are correct answers to different questions, and neither should
+be quoted alone. **"What fraction of all bytes across every session does
+text compression address" is roughly 13–22% depending on which sessions you
+sample (19.5% for the full corpus as it stands). "What fraction of a
+typical single session is compressible" is closer to 45%, with plenty of
+sessions carrying zero image data at all.** What holds under both views: a
+handful of sessions get large enough, and non-text-heavy enough, that no
+text compressor — squeeze or anything else — should claim it addresses
+"most" tool-output bytes in aggregate across a corpus; but for any *given*
+ordinary session, the compressible band is often close to half, not a
+rounding error. `Read` and `Bash` dominate that band across the corpus
+(36.0M and 25.5M bytes) — the two tools whose output size varies most call
+to call. Full per-tool breakdown in `survey.py`'s output. (The source
+directory is live — it includes this very session's own transcript, growing
+as this README gets written — so any rerun's absolute counts will differ
+slightly from what's pasted here.)
+
+This is the more generalizable finding here: a fact about the shape of real
+agent tool output, and about how unstable a single point estimate of it is,
+true regardless of which compressor anyone builds next — not a property of
+squeeze or of one session. The two findings below are about what happens
+inside whichever slice of that data you're looking at (plus what's free
+everywhere else, regardless of band).
 
 ### 2. Four of five deterministic prefilters are provably lossless — the shipped default
 
