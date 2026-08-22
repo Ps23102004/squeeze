@@ -1,0 +1,15 @@
+[project]
+name = "squeeze"
+version = "0.1.0"
+description = "Compress agent tool output before an expensive model sees it."
+authors = [{ name = "Parth Singh" }]
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Ps23102004/squeeze"
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
